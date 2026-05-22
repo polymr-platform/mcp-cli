@@ -216,7 +216,7 @@ async fn handle_request(
                         "call": true
                     },
                     "experimental": {
-                        "policy": true
+                        "policy": { "enabled": true }
                     },
                     "_meta": {
                         "server": "mcp-cli",
