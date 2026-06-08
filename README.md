@@ -147,6 +147,7 @@ Safe defaults (read-only commands):
 - `execute:cli:safe:awk` -> text processing
 - `execute:cli:safe:rg` -> ripgrep search
 - `execute:cli:safe:jar` -> list jar contents
+- `execute:cli:safe:javap` -> inspect Java classfiles
 - `execute:cli:safe:tar` -> list tar contents
 - `execute:cli:safe:unzip` -> list zip contents
 - `execute:cli:safe:fd` -> file finder

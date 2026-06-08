@@ -38,6 +38,7 @@ execute:cli:safe:sed -> sed [!-i,!--in-place,!-i.bak]
 execute:cli:safe:awk -> awk
 execute:cli:safe:rg -> rg
 execute:cli:safe:jar -> jar [t,tf,tvf,--list]
+execute:cli:safe:javap -> javap
 execute:cli:safe:tar -> tar [-t,-tf,-tvf]
 execute:cli:safe:unzip -> unzip [-l,-Z]
 execute:cli:safe:fd -> fd
