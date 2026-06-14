@@ -45,10 +45,10 @@ Example:
 
 ```json
 {
-  "rules": [
-    "execute:cli:safe:gh -> gh repo [view,list]",
-    "disable execute:cli:safe:gh -> gh repo [view,list]"
-  ]
+	"rules": [
+		"execute:cli:safe:gh -> gh repo [view,list]",
+		"disable execute:cli:safe:gh -> gh repo [view,list]"
+	]
 }
 ```
 
