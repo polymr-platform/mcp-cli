@@ -111,6 +111,8 @@ gh repo file.txt view   # denied
 
 Safe defaults (read-only commands):
 
+Note: output/input redirects (`>`, `>>`, `<`, `<<`, etc.) are always treated as unsafe, even for safe commands.
+
 - `execute:cli:safe:ls` -> list directory contents
 - `execute:cli:safe:pwd` -> print working directory
 - `execute:cli:safe:whoami` -> show current user
@@ -120,6 +122,8 @@ Safe defaults (read-only commands):
 - `execute:cli:safe:time` -> timing wrapper
 - `execute:cli:safe:env` -> environment listing
 - `execute:cli:safe:printenv` -> environment listing
+- `execute:cli:safe:echo` -> print text
+- `execute:cli:safe:printf` -> print formatted text
 - `execute:cli:safe:which` -> locate binaries
 - `execute:cli:safe:type` -> shell type lookup
 - `execute:cli:safe:command` -> shell command lookup
@@ -172,6 +176,7 @@ Safe defaults (read-only commands):
 - `execute:cli:safe:jq` -> JSON processing
 - `execute:cli:safe:yq` -> YAML processing
 - `execute:cli:safe:cd` -> change directory
+- `execute:cli:safe:set` -> shell options
 - `execute:cli:safe:git` -> read-only git commands
 - `execute:cli:safe:gh` -> read-only GitHub CLI commands
 - `execute:cli:safe:docker` -> read-only Docker queries

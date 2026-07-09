@@ -802,7 +802,11 @@ fn contains_redirect_tokens(tokens: &[String]) -> bool {
 		"&>>",
 		">|"
 	];
-	tokens.iter().any(|token| redirect_tokens.iter().any(|entry| token == entry))
+	tokens.iter().any(|token| {
+		redirect_tokens
+			.iter()
+			.any(|entry| token == entry || token.starts_with(entry))
+	})
 }
 
 fn contains_unsafe_nodes(root: tree_sitter::Node, start: usize, end: usize) -> bool {

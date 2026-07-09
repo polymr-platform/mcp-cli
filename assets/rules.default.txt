@@ -11,6 +11,8 @@ execute:cli:safe:date -> date
 execute:cli:safe:time -> time
 execute:cli:safe:env -> env
 execute:cli:safe:printenv -> printenv
+execute:cli:safe:echo -> echo
+execute:cli:safe:printf -> printf
 execute:cli:safe:which -> which
 execute:cli:safe:type -> type
 execute:cli:safe:command -> command
@@ -63,6 +65,7 @@ execute:cli:safe:strings -> strings
 execute:cli:safe:jq -> jq
 execute:cli:safe:yq -> yq
 execute:cli:safe:cd -> cd
+execute:cli:safe:set -> set
 execute:cli:safe:git -> git [status,log,diff,show,rev-parse,ls-files,ls-tree,cat-file,grep,blame]
 execute:cli:safe:gh -> gh repo [view,list]
 execute:cli:safe:gh -> gh issue [view,list]
