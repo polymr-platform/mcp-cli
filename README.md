@@ -32,6 +32,7 @@ Supported CLI flags:
 - `--allow-root <path>`: additional root (repeatable)
 - `--allow-escape`: allow paths outside configured roots
 - `--dynamic-scopes`: allow execution when scopes are only known at runtime
+- `--max-output-bytes <n>`: cap combined returned stdout/stderr bytes (default: `65536`)
 - `--rules <path>`: rules file path (default: `.mcp-cli/rules.txt`)
 - `--config <path>`: config JSON file
 - `--print-config-schema`: print configuration schema and exit
@@ -40,11 +41,13 @@ Configuration fields:
 
 - `rules`: inline rules in the same DSL format as the rules file
 - `dynamic_scopes`: allow execution when scopes are only known at runtime
+- `max_output_bytes`: maximum combined stdout/stderr bytes returned to the client
 
 Example:
 
 ```json
 {
+	"max_output_bytes": 65536,
 	"rules": [
 		"execute:cli:safe:gh -> gh repo [view,list]",
 		"disable execute:cli:safe:gh -> gh repo [view,list]"
@@ -58,9 +61,12 @@ Environment variables:
 - `MCP_ALLOWED_ROOTS`: comma-separated list for `--allow-root`
 - `MCP_ALLOW_ESCAPE`: `1|true|yes`
 - `MCP_DYNAMIC_SCOPES`: `1|true|yes`
+- `MCP_MAX_OUTPUT_BYTES`: same as `--max-output-bytes`
 - `MCP_RULES`: same as `--rules`
 - `MCP_RULES_INLINE`: inline rules in the same DSL format as the rules file
 - `MCP_CONFIG`: same as `--config`
+
+When command output exceeds the configured limit, both `structuredContent` and text `content` are truncated before the response is sent, and `structuredContent.outputLimit` reports the original byte counts plus omitted bytes.
 
 ## Rules file
 

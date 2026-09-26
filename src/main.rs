@@ -101,6 +101,7 @@ struct Config {
 	default_root: PathBuf,
 	allow_escape: bool,
 	dynamic_scopes: bool,
+	max_output_bytes: usize,
 	rules_path: PathBuf,
 	rules: Vec<String>,
 }
@@ -423,6 +424,7 @@ async fn run_script(
 		let output = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), cmd.output()).await.map_err(|_| anyhow!("command timeout"))??;
 		return Ok(
 			build_tool_outcome(
+				config.max_output_bytes,
 				intents,
 				requested_scopes,
 				output.status.code(),
@@ -434,6 +436,7 @@ async fn run_script(
 	let output = cmd.output().await?;
 	Ok(
 		build_tool_outcome(
+			config.max_output_bytes,
 			intents,
 			requested_scopes,
 			output.status.code(),
@@ -444,11 +447,13 @@ async fn run_script(
 }
 
 fn build_tool_outcome(
+	max_output_bytes: usize,
 	intents: Vec<CommandIntent>,
 	requested_scopes: Vec<String>,
 	exit_code: Option<i32>,
 	stdout: String,
 	stderr: String) -> ToolOutcome {
+	let truncation = truncate_output(stdout, stderr, max_output_bytes);
 	let safe_count = intents.iter()
 		.filter(|intent| intent.scope.contains("execute:cli:safe:"))
 		.count();
@@ -460,20 +465,32 @@ fn build_tool_outcome(
 		unsafe_count,
 		exit_code.map(|code| code.to_string()).unwrap_or_else(|| "unknown".to_string())
 	);
-	let content_text = if stdout.is_empty() {
-		stderr.clone()
+	let content_text = if truncation.stdout.is_empty() && truncation.stderr.is_empty() {
+		String::new()
 	}
-	else if stderr.is_empty() {
-		stdout.clone()
+	else if truncation.stdout.is_empty() {
+		truncation.stderr.clone()
+	}
+	else if truncation.stderr.is_empty() {
+		truncation.stdout.clone()
 	}
 	else {
-		format!("{}\n--\n{}", stdout, stderr)
+		format!("{}\n--\n{}", truncation.stdout, truncation.stderr)
 	};
-	let structured = json!({
+	let mut structured = json!({
 		"exitCode": exit_code,
-		"stdout": stdout,
-		"stderr": stderr
+		"stdout": truncation.stdout,
+		"stderr": truncation.stderr
 	});
+	if truncation.truncated {
+		structured["outputLimit"] = json!({
+			"truncated": true,
+			"maxBytes": max_output_bytes,
+			"stdoutBytes": truncation.stdout_bytes,
+			"stderrBytes": truncation.stderr_bytes,
+			"omittedBytes": truncation.omitted_bytes
+		});
+	}
 	let meta = if requested_scopes.is_empty() {
 		json!({
 			"displayMessage": summary
@@ -496,6 +513,81 @@ fn build_tool_outcome(
 		}),
 		meta: None
 	}
+}
+
+struct TruncatedOutput {
+	stdout: String,
+	stderr: String,
+	stdout_bytes: usize,
+	stderr_bytes: usize,
+	omitted_bytes: usize,
+	truncated: bool,
+}
+
+fn truncate_output(stdout: String, stderr: String, max_output_bytes: usize) -> TruncatedOutput {
+	let stdout_bytes = stdout.len();
+	let stderr_bytes = stderr.len();
+	let total_bytes = stdout_bytes + stderr_bytes;
+	if total_bytes <= max_output_bytes {
+		return TruncatedOutput {
+			stdout,
+			stderr,
+			stdout_bytes,
+			stderr_bytes,
+			omitted_bytes: 0,
+			truncated: false,
+		};
+	}
+	let (stdout_limit, stderr_limit) = split_output_budget(stdout_bytes, stderr_bytes, max_output_bytes);
+	TruncatedOutput {
+		stdout: truncate_string_bytes(&stdout, stdout_limit),
+		stderr: truncate_string_bytes(&stderr, stderr_limit),
+		stdout_bytes,
+		stderr_bytes,
+		omitted_bytes: total_bytes.saturating_sub(max_output_bytes),
+		truncated: true,
+	}
+}
+
+fn split_output_budget(stdout_bytes: usize, stderr_bytes: usize, max_output_bytes: usize) -> (usize, usize) {
+	if max_output_bytes == 0 {
+		return (0, 0);
+	}
+	if stdout_bytes == 0 {
+		return (0, max_output_bytes.min(stderr_bytes));
+	}
+	if stderr_bytes == 0 {
+		return (max_output_bytes.min(stdout_bytes), 0);
+	}
+	let stdout_share = max_output_bytes.saturating_mul(stdout_bytes) / (stdout_bytes + stderr_bytes);
+	let stdout_limit = stdout_share.clamp(1, stdout_bytes.min(max_output_bytes.saturating_sub(1)));
+	let stderr_limit = max_output_bytes.saturating_sub(stdout_limit).min(stderr_bytes);
+	(stdout_limit, stderr_limit)
+}
+
+fn truncate_string_bytes(value: &str, limit: usize) -> String {
+	if value.len() <= limit {
+		return value.to_string();
+	}
+	if limit == 0 {
+		return String::new();
+	}
+	let mut end = limit;
+	while !value.is_char_boundary(end) {
+		end -= 1;
+	}
+	let omitted_bytes = value.len().saturating_sub(end);
+	let suffix = format!("\n[output truncated: {} bytes omitted]", omitted_bytes);
+	if suffix.len() >= limit {
+		return value[..end].to_string();
+	}
+	let mut content_limit = limit - suffix.len();
+	while content_limit > 0 && !value.is_char_boundary(content_limit) {
+		content_limit -= 1;
+	}
+	let mut output = value[..content_limit].to_string();
+	output.push_str(&suffix);
+	output
 }
 
 fn classify_command(
@@ -1125,6 +1217,7 @@ fn load_bash_language() -> Language {
 
 fn load_config() -> Result<Config> {
 	let cwd = env::current_dir()?;
+	let mut max_output_bytes = 64 * 1024;
 	let mut roots = vec![RootConfig {
 		path: cwd.clone(),
 		default: true,
@@ -1154,6 +1247,9 @@ fn load_config() -> Result<Config> {
 	}
 	if let Ok(value) = env::var("MCP_DYNAMIC_SCOPES") {
 		dynamic_scopes = matches!(value.as_str(), "1" | "true" | "yes");
+	}
+	if let Ok(value) = env::var("MCP_MAX_OUTPUT_BYTES") {
+		max_output_bytes = value.parse::<usize>()?;
 	}
 	if let Ok(value) = env::var("MCP_RULES") {
 		rules_path = PathBuf::from(value);
@@ -1193,6 +1289,11 @@ fn load_config() -> Result<Config> {
 					rules_path = PathBuf::from(value);
 				}
 			}
+			"--max-output-bytes" => {
+				if let Some(value) = args.next() {
+					max_output_bytes = value.parse::<usize>()?;
+				}
+			}
 			"--config" => {
 				if let Some(value) = args.next() {
 					config_path = Some(PathBuf::from(value));
@@ -1208,6 +1309,7 @@ fn load_config() -> Result<Config> {
 		roots,
 		allow_escape,
 		dynamic_scopes,
+		max_output_bytes,
 		rules_path,
 		rules
 	)?;
@@ -1263,6 +1365,11 @@ fn apply_config_override(mut base: Config, value: &Value) -> Result<Config> {
 					base.dynamic_scopes = value.as_bool().ok_or_else(|| anyhow!("dynamic_scopes must be boolean"))?;
 				}
 			}
+			"max_output_bytes" => {
+				if !value.is_null() {
+					base.max_output_bytes = value.as_u64().ok_or_else(|| anyhow!("max_output_bytes must be non-negative integer"))? as usize;
+				}
+			}
 			"rules_path" => {
 				if !value.is_null() {
 					base.rules_path = PathBuf::from(value.as_str().ok_or_else(|| anyhow!("rules_path must be string"))?);
@@ -1288,6 +1395,7 @@ fn apply_config_override(mut base: Config, value: &Value) -> Result<Config> {
 		base.roots.clone(),
 		base.allow_escape,
 		base.dynamic_scopes,
+		base.max_output_bytes,
 		base.rules_path.clone(),
 		base.rules.clone()
 	)
@@ -1319,6 +1427,7 @@ fn finalize_config(
 	mut roots: Vec<RootConfig>,
 	allow_escape: bool,
 	dynamic_scopes: bool,
+	max_output_bytes: usize,
 	rules_path: PathBuf,
 	rules: Vec<String>) -> Result<Config> {
 	let default_index = roots.iter()
@@ -1336,6 +1445,7 @@ fn finalize_config(
 		default_root,
 		allow_escape,
 		dynamic_scopes,
+		max_output_bytes,
 		rules_path,
 		rules
 	})
@@ -1367,16 +1477,22 @@ fn config_schema() -> Value {
                 "description": "Allow paths outside configured roots.",
                 "scope": "any"
             },
-            "dynamic_scopes": {
-                "type": "boolean",
-                "description": "Allow execution when scopes are only known at runtime. Default: true.",
-                "scope": "any"
-            },
-            "rules_path": {
-                "type": "string",
-                "description": "Path to the command rules file.",
-                "scope": "configuration"
-            },
+			"dynamic_scopes": {
+				"type": "boolean",
+				"description": "Allow execution when scopes are only known at runtime. Default: true.",
+				"scope": "any"
+			},
+			"max_output_bytes": {
+				"type": "integer",
+				"minimum": 0,
+				"description": "Maximum combined stdout/stderr bytes returned to the client. Default: 65536.",
+				"scope": "any"
+			},
+			"rules_path": {
+				"type": "string",
+				"description": "Path to the command rules file.",
+				"scope": "configuration"
+			},
             "rules": {
                 "type": "array",
                 "description": "Inline command rules in the same DSL format as the rules file.",
@@ -1386,4 +1502,42 @@ fn config_schema() -> Value {
         },
 		"required": ["roots"]
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{split_output_budget, truncate_output, truncate_string_bytes};
+
+	#[test]
+	fn truncates_single_stream_to_limit() {
+		let output = truncate_output("a".repeat(100), String::new(), 32);
+		assert!(output.truncated);
+		assert!(output.stdout.len() <= 32);
+		assert_eq!(output.stderr, "");
+		assert_eq!(output.omitted_bytes, 68);
+	}
+
+	#[test]
+	fn splits_budget_across_stdout_and_stderr() {
+		let (stdout_limit, stderr_limit) = split_output_budget(90, 10, 50);
+		assert_eq!(stdout_limit + stderr_limit, 50);
+		assert!(stdout_limit > stderr_limit);
+	}
+
+	#[test]
+	fn preserves_utf8_boundaries_when_truncating() {
+		let value = "hello🙂world";
+		let truncated = truncate_string_bytes(value, 10);
+		assert!(truncated.is_char_boundary(truncated.len()));
+		assert!(truncated.len() <= 10);
+	}
+
+	#[test]
+	fn zero_budget_returns_empty_streams() {
+		let output = truncate_output("stdout".to_string(), "stderr".to_string(), 0);
+		assert!(output.truncated);
+		assert!(output.stdout.is_empty());
+		assert!(output.stderr.is_empty());
+		assert_eq!(output.omitted_bytes, 12);
+	}
 }
