@@ -32,7 +32,8 @@ Supported CLI flags:
 - `--allow-root <path>`: additional root (repeatable)
 - `--allow-escape`: allow paths outside configured roots
 - `--dynamic-scopes`: allow execution when scopes are only known at runtime
-- `--max-output-bytes <n>`: cap combined returned stdout/stderr bytes (default: `65536`)
+- `--max-output-bytes <n>`: cap combined retained stdout/stderr bytes (default: `65536`)
+- `--max-concurrent-commands <n>`: simultaneous scripts per server process (default: `8`, minimum: `1`)
 - `--rules <path>`: rules file path (default: `.mcp-cli/rules.txt`)
 - `--config <path>`: config JSON file
 - `--print-config-schema`: print configuration schema and exit
@@ -41,7 +42,8 @@ Configuration fields:
 
 - `rules`: inline rules in the same DSL format as the rules file
 - `dynamic_scopes`: allow execution when scopes are only known at runtime
-- `max_output_bytes`: maximum combined stdout/stderr bytes returned to the client
+- `max_output_bytes`: maximum combined raw stdout/stderr bytes retained
+- `max_concurrent_commands`: maximum simultaneous scripts per server process (default: `8`)
 
 Example:
 
@@ -62,11 +64,16 @@ Environment variables:
 - `MCP_ALLOW_ESCAPE`: `1|true|yes`
 - `MCP_DYNAMIC_SCOPES`: `1|true|yes`
 - `MCP_MAX_OUTPUT_BYTES`: same as `--max-output-bytes`
+- `MCP_MAX_CONCURRENT_COMMANDS`: same as `--max-concurrent-commands`
 - `MCP_RULES`: same as `--rules`
 - `MCP_RULES_INLINE`: inline rules in the same DSL format as the rules file
 - `MCP_CONFIG`: same as `--config`
 
-When command output exceeds the configured limit, both `structuredContent` and text `content` are truncated before the response is sent, and `structuredContent.outputLimit` reports the original byte counts plus omitted bytes.
+Calls can execute concurrently within one server process; responses may arrive out of request order and are matched by JSON-RPC ID. Calls exceeding `max_concurrent_commands` receive a `too many concurrent commands` error instead of waiting. Changing that limit via `initialize` requires no active commands.
+
+Commands default to a 15-minute timeout. `timeout_ms` may exceed 15 minutes, but must be a positive integer. Timed-out commands and their process groups are terminated.
+
+Output is drained continuously, retaining at most `max_output_bytes` raw bytes across stdout and stderr combined (half from the start, half from the end). Each stream with omitted content contains an inline `[... N bytes stripped from stdout/stderr ...]` marker between its retained beginning and end; `structuredContent.outputLimit` reports original byte counts and omitted bytes. Markers and UTF-8 replacement characters can make the rendered response slightly larger than the raw-byte limit.
 
 ## Rules file
 

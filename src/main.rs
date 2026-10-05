@@ -2,12 +2,17 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shell_words::split;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::time::Duration;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 use tree_sitter::{Language, Parser, TreeCursor};
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +107,7 @@ struct Config {
 	allow_escape: bool,
 	dynamic_scopes: bool,
 	max_output_bytes: usize,
+	max_concurrent_commands: usize,
 	rules_path: PathBuf,
 	rules: Vec<String>,
 }
@@ -158,36 +164,79 @@ async fn main() -> Result<()> {
 	let stdin = io::stdin();
 	let stdout = io::stdout();
 	let mut reader = BufReader::new(stdin).lines();
-	let mut writer = io::BufWriter::new(stdout);
+	let (responses, mut pending) = mpsc::channel::<Response>(32);
+	let writer_task = tokio::spawn(async move {
+		let mut writer = io::BufWriter::new(stdout);
+		while let Some(response) = pending.recv().await {
+			write_response(&mut writer, response).await?;
+		}
+		Ok::<(), anyhow::Error>(())
+	});
+	let mut tasks = JoinSet::new();
+	let mut slots = Arc::new(Semaphore::new(config.max_concurrent_commands));
 	while let Some(line) = reader.next_line().await? {
+		while let Some(result) = tasks.try_join_next() {
+			if let Err(err) = result {
+				eprintln!("command task failed: {err}");
+			}
+		}
 		if line.trim().is_empty() {
 			continue;
 		}
 		let req: Request = match serde_json::from_str(&line) {
 			Ok(req) => req,
 			Err(err) => {
-				let resp = Response::err(Value::Null, -32700, err.to_string());
-				write_response(&mut writer, resp).await?;
+				responses.send(Response::err(Value::Null, -32700, err.to_string())).await?;
 				continue;
 			}
 		};
 		if req.method == "initialize" {
-			if let Err(err) = apply_initialize_config(&mut config, &req) {
-				let resp = Response::err(req.id.clone(), -32602, err.to_string());
-				write_response(&mut writer, resp).await?;
+			let mut updated = config.clone();
+			if let Err(err) = apply_initialize_config(&mut updated, &req) {
+				responses.send(Response::err(req.id, -32602, err.to_string())).await?;
 				continue;
 			}
+			if updated.max_concurrent_commands != config.max_concurrent_commands {
+				if slots.available_permits() != config.max_concurrent_commands {
+					responses.send(Response::err(req.id, -32602, "cannot change max_concurrent_commands while commands are running")).await?;
+					continue;
+				}
+				slots = Arc::new(Semaphore::new(updated.max_concurrent_commands));
+			}
+			config = updated;
 			ensure_rules_file(&config.rules_path)?;
 			rules = load_rules_with_inline(&config.rules_path, &config.rules)?;
 		}
-		let resp = handle_request(
-			&config,
-			&rules,
-			&language,
-			req
-		).await;
-		write_response(&mut writer, resp).await?;
+		if req.method != "tools/call" {
+			responses.send(handle_request(&config, &rules, &language, req).await).await?;
+			continue;
+		}
+		let permit = match slots.clone().try_acquire_owned() {
+			Ok(permit) => permit,
+			Err(_) => {
+				responses.send(Response::err(req.id, -32000, "too many concurrent commands")).await?;
+				continue;
+			}
+		};
+		let config = config.clone();
+		let rules = rules.clone();
+		let language = language.clone();
+		let responses = responses.clone();
+		tasks.spawn(async move {
+			let _permit = permit;
+			let response = handle_request(&config, &rules, &language, req).await;
+			if responses.send(response).await.is_err() {
+				eprintln!("response writer stopped before command completed");
+			}
+		});
 	}
+	while let Some(result) = tasks.join_next().await {
+		if let Err(err) = result {
+			eprintln!("command task failed: {err}");
+		}
+	}
+	drop(responses);
+	writer_task.await??;
 	Ok(())
 }
 
@@ -307,7 +356,7 @@ impl std::error::Error for RequestedScopesError {}
 fn tool_definition() -> Value {
 	json!({
 		"name": "run_script",
-		"description": "Run a bash script with command safety checks",
+		"description": "Run a bash script with command safety checks. Execution defaults to 15 minutes; timeout_ms must be positive and may exceed that default. Output retains a bounded beginning and end; '[... N bytes stripped from stdout/stderr ...]' marks omitted content. Calls may run concurrently with other scripts.",
 		"annotations": {
             "dynamic_scopes": ["execute:cli:safe:*", "execute:cli:unsafe:*"],
             "group": "cli",
@@ -320,7 +369,7 @@ fn tool_definition() -> Value {
             "properties": {
                 "script": { "type": "string", "description": "Bash script to run. Multi-line supported." },
                 "cwd": { "type": "string", "description": "Working directory for the script." },
-                "timeout_ms": { "type": "integer", "minimum": 0, "description": "Execution timeout in milliseconds." }
+                "timeout_ms": { "type": "integer", "minimum": 1, "description": "Execution timeout in milliseconds. Default: 900000 (15 minutes)." }
             },
             "required": ["script"],
             "additionalProperties": false
@@ -329,8 +378,9 @@ fn tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "exitCode": { "type": ["integer", "null"] },
-                "stdout": { "type": "string" },
-                "stderr": { "type": "string" }
+                "stdout": { "type": "string", "description": "Captured stdout; a bytes-stripped marker separates retained beginning and end when truncated." },
+                "stderr": { "type": "string", "description": "Captured stderr; a bytes-stripped marker separates retained beginning and end when truncated." },
+                "outputLimit": { "type": "object", "description": "Present when output was truncated; includes maxBytes, stdoutBytes, stderrBytes and omittedBytes." }
             },
             "required": ["stdout", "stderr"]
         }
@@ -347,7 +397,11 @@ async fn run_script(
 		.and_then(Value::as_str)
 		.ok_or_else(|| anyhow!("script is required"))?;
 	let cwd = resolve_cwd(args.get("cwd").and_then(Value::as_str), config)?;
-	let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+	let timeout_ms = match args.get("timeout_ms") {
+		None => 900_000,
+		Some(value) => value.as_u64().filter(|value| *value > 0)
+			.ok_or_else(|| anyhow!("timeout_ms must be a positive integer"))?,
+	};
 	let dynamic_scopes = meta.get("dynamic_scopes")
 		.or_else(|| meta.get("dynamicScopes"))
 		.and_then(Value::as_bool)
@@ -415,45 +469,150 @@ async fn run_script(
 			scopes: requested_scopes
 		}.into());
 	}
-	let mut cmd = Command::new("bash");
-	cmd.arg("-lc")
-		.arg(script)
-		.current_dir(&cwd);
-	if let Some(timeout_ms) = timeout_ms {
-		cmd.kill_on_drop(true);
-		let output = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), cmd.output()).await.map_err(|_| anyhow!("command timeout"))??;
-		return Ok(
-			build_tool_outcome(
-				config.max_output_bytes,
-				intents,
-				requested_scopes,
-				output.status.code(),
-				String::from_utf8_lossy(&output.stdout).to_string(),
-				String::from_utf8_lossy(&output.stderr).to_string()
-			)
-		);
-	}
-	let output = cmd.output().await?;
-	Ok(
-		build_tool_outcome(
-			config.max_output_bytes,
-			intents,
-			requested_scopes,
-			output.status.code(),
-			String::from_utf8_lossy(&output.stdout).to_string(),
-			String::from_utf8_lossy(&output.stderr).to_string()
-		)
-	)
+	let (exit_code, output) = execute_script(script, &cwd, timeout_ms, config.max_output_bytes).await?;
+	Ok(build_tool_outcome(config.max_output_bytes, intents, requested_scopes, exit_code, output))
 }
+
+async fn execute_script(script: &str, cwd: &Path, timeout_ms: u64, max_output_bytes: usize) -> Result<(Option<i32>, CapturedOutput)> {
+	let mut cmd = Command::new("bash");
+	cmd.arg("-lc").arg(script).current_dir(cwd)
+		.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+		.kill_on_drop(true);
+	#[cfg(unix)]
+	cmd.process_group(0);
+	let mut child = cmd.spawn()?;
+	let process_id = child.id();
+	let stdout = child.stdout.take().ok_or_else(|| anyhow!("stdout pipe unavailable"))?;
+	let stderr = child.stderr.take().ok_or_else(|| anyhow!("stderr pipe unavailable"))?;
+	let output = Arc::new(Mutex::new(CapturedOutput::new(max_output_bytes)));
+	let result = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+		let (status, (), ()) = tokio::try_join!(
+			child.wait(),
+			read_output(stdout, output.clone(), false),
+			read_output(stderr, output.clone(), true)
+		)?;
+		Ok::<_, io::Error>(status)
+	}).await;
+	match result {
+		Ok(Ok(status)) => {
+			let output = Arc::try_unwrap(output).map_err(|_| anyhow!("output readers still active"))?
+				.into_inner().map_err(|_| anyhow!("output lock poisoned"))?;
+			Ok((status.code(), output))
+		}
+		other => {
+			#[cfg(unix)]
+			if let Some(pid) = process_id {
+				// Bash may already have exited while a descendant still owns the pipes.
+				if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == -1 {
+					let err = io::Error::last_os_error();
+					if err.raw_os_error() != Some(libc::ESRCH) {
+						eprintln!("failed to kill command process group: {err}");
+					}
+				}
+			}
+			if let Err(err) = child.start_kill() {
+				eprintln!("failed to kill command: {err}");
+			}
+			if let Err(err) = child.wait().await {
+				eprintln!("failed to reap command: {err}");
+			}
+			match other {
+				Err(_) => Err(anyhow!("command timeout after {} ms", timeout_ms)),
+				Ok(Err(err)) => Err(err.into()),
+				Ok(Ok(_)) => unreachable!(),
+			}
+		}
+	}
+	}
+
+async fn read_output<R: AsyncRead + Unpin>(mut reader: R, output: Arc<Mutex<CapturedOutput>>, stderr: bool) -> io::Result<()> {
+	let mut buffer = [0u8; 8192];
+	loop {
+		let size = reader.read(&mut buffer).await?;
+		if size == 0 {
+			return Ok(());
+		}
+		output.lock().expect("output lock poisoned").push(&buffer[..size], stderr);
+	}
+	}
+
+struct CapturedOutput {
+	head: Vec<(u8, bool)>,
+	tail: VecDeque<(u8, bool)>,
+	head_limit: usize,
+	tail_limit: usize,
+	stdout_bytes: usize,
+	stderr_bytes: usize,
+	}
+
+impl CapturedOutput {
+	fn new(limit: usize) -> Self {
+		Self {
+			head: Vec::new(),
+			tail: VecDeque::new(),
+			head_limit: limit / 2 + limit % 2,
+			tail_limit: limit / 2,
+			stdout_bytes: 0,
+			stderr_bytes: 0,
+		}
+	}
+
+	fn push(&mut self, bytes: &[u8], stderr: bool) {
+		let count = if stderr { &mut self.stderr_bytes } else { &mut self.stdout_bytes };
+		*count = count.saturating_add(bytes.len());
+		let mut bytes = bytes;
+		let available = self.head_limit.saturating_sub(self.head.len()).min(bytes.len());
+		self.head.extend(bytes[..available].iter().map(|byte| (*byte, stderr)));
+		bytes = &bytes[available..];
+		if self.tail_limit == 0 {
+			return;
+		}
+		if bytes.len() >= self.tail_limit {
+			self.tail.clear();
+			self.tail.extend(bytes[bytes.len() - self.tail_limit..].iter().map(|byte| (*byte, stderr)));
+		}
+		else {
+			let remove = self.tail.len().saturating_add(bytes.len()).saturating_sub(self.tail_limit);
+			self.tail.drain(..remove);
+			self.tail.extend(bytes.iter().map(|byte| (*byte, stderr)));
+		}
+	}
+
+	fn finish(&self) -> TruncatedOutput {
+		let stdout = self.stream(false);
+		let stderr = self.stream(true);
+		let omitted_bytes = self.stdout_bytes.saturating_add(self.stderr_bytes)
+			.saturating_sub(self.head.len().saturating_add(self.tail.len()));
+		TruncatedOutput {
+			stdout,
+			stderr,
+			stdout_bytes: self.stdout_bytes,
+			stderr_bytes: self.stderr_bytes,
+			omitted_bytes,
+			truncated: omitted_bytes > 0,
+		}
+	}
+
+	fn stream(&self, stderr: bool) -> String {
+		let head: Vec<u8> = self.head.iter().filter(|(_, stream)| *stream == stderr).map(|(byte, _)| *byte).collect();
+		let tail: Vec<u8> = self.tail.iter().filter(|(_, stream)| *stream == stderr).map(|(byte, _)| *byte).collect();
+		let total = if stderr { self.stderr_bytes } else { self.stdout_bytes };
+		let omitted = total.saturating_sub(head.len() + tail.len());
+		if omitted == 0 {
+			return String::from_utf8_lossy(&[head, tail].concat()).into_owned();
+		}
+		format!("{}\n[... {} bytes stripped from {} ...]\n{}",
+			String::from_utf8_lossy(&head), omitted, if stderr { "stderr" } else { "stdout" }, String::from_utf8_lossy(&tail))
+	}
+	}
 
 fn build_tool_outcome(
 	max_output_bytes: usize,
 	intents: Vec<CommandIntent>,
 	requested_scopes: Vec<String>,
 	exit_code: Option<i32>,
-	stdout: String,
-	stderr: String) -> ToolOutcome {
-	let truncation = truncate_output(stdout, stderr, max_output_bytes);
+	output: CapturedOutput) -> ToolOutcome {
+	let truncation = output.finish();
 	let safe_count = intents.iter()
 		.filter(|intent| intent.scope.contains("execute:cli:safe:"))
 		.count();
@@ -522,72 +681,6 @@ struct TruncatedOutput {
 	stderr_bytes: usize,
 	omitted_bytes: usize,
 	truncated: bool,
-}
-
-fn truncate_output(stdout: String, stderr: String, max_output_bytes: usize) -> TruncatedOutput {
-	let stdout_bytes = stdout.len();
-	let stderr_bytes = stderr.len();
-	let total_bytes = stdout_bytes + stderr_bytes;
-	if total_bytes <= max_output_bytes {
-		return TruncatedOutput {
-			stdout,
-			stderr,
-			stdout_bytes,
-			stderr_bytes,
-			omitted_bytes: 0,
-			truncated: false,
-		};
-	}
-	let (stdout_limit, stderr_limit) = split_output_budget(stdout_bytes, stderr_bytes, max_output_bytes);
-	TruncatedOutput {
-		stdout: truncate_string_bytes(&stdout, stdout_limit),
-		stderr: truncate_string_bytes(&stderr, stderr_limit),
-		stdout_bytes,
-		stderr_bytes,
-		omitted_bytes: total_bytes.saturating_sub(max_output_bytes),
-		truncated: true,
-	}
-}
-
-fn split_output_budget(stdout_bytes: usize, stderr_bytes: usize, max_output_bytes: usize) -> (usize, usize) {
-	if max_output_bytes == 0 {
-		return (0, 0);
-	}
-	if stdout_bytes == 0 {
-		return (0, max_output_bytes.min(stderr_bytes));
-	}
-	if stderr_bytes == 0 {
-		return (max_output_bytes.min(stdout_bytes), 0);
-	}
-	let stdout_share = max_output_bytes.saturating_mul(stdout_bytes) / (stdout_bytes + stderr_bytes);
-	let stdout_limit = stdout_share.clamp(1, stdout_bytes.min(max_output_bytes.saturating_sub(1)));
-	let stderr_limit = max_output_bytes.saturating_sub(stdout_limit).min(stderr_bytes);
-	(stdout_limit, stderr_limit)
-}
-
-fn truncate_string_bytes(value: &str, limit: usize) -> String {
-	if value.len() <= limit {
-		return value.to_string();
-	}
-	if limit == 0 {
-		return String::new();
-	}
-	let mut end = limit;
-	while !value.is_char_boundary(end) {
-		end -= 1;
-	}
-	let omitted_bytes = value.len().saturating_sub(end);
-	let suffix = format!("\n[output truncated: {} bytes omitted]", omitted_bytes);
-	if suffix.len() >= limit {
-		return value[..end].to_string();
-	}
-	let mut content_limit = limit - suffix.len();
-	while content_limit > 0 && !value.is_char_boundary(content_limit) {
-		content_limit -= 1;
-	}
-	let mut output = value[..content_limit].to_string();
-	output.push_str(&suffix);
-	output
 }
 
 fn classify_command(
@@ -1218,6 +1311,7 @@ fn load_bash_language() -> Language {
 fn load_config() -> Result<Config> {
 	let cwd = env::current_dir()?;
 	let mut max_output_bytes = 64 * 1024;
+	let mut max_concurrent_commands = 8;
 	let mut roots = vec![RootConfig {
 		path: cwd.clone(),
 		default: true,
@@ -1250,6 +1344,9 @@ fn load_config() -> Result<Config> {
 	}
 	if let Ok(value) = env::var("MCP_MAX_OUTPUT_BYTES") {
 		max_output_bytes = value.parse::<usize>()?;
+	}
+	if let Ok(value) = env::var("MCP_MAX_CONCURRENT_COMMANDS") {
+		max_concurrent_commands = value.parse::<usize>()?;
 	}
 	if let Ok(value) = env::var("MCP_RULES") {
 		rules_path = PathBuf::from(value);
@@ -1294,6 +1391,11 @@ fn load_config() -> Result<Config> {
 					max_output_bytes = value.parse::<usize>()?;
 				}
 			}
+			"--max-concurrent-commands" => {
+				if let Some(value) = args.next() {
+					max_concurrent_commands = value.parse::<usize>()?;
+				}
+			}
 			"--config" => {
 				if let Some(value) = args.next() {
 					config_path = Some(PathBuf::from(value));
@@ -1310,6 +1412,7 @@ fn load_config() -> Result<Config> {
 		allow_escape,
 		dynamic_scopes,
 		max_output_bytes,
+		max_concurrent_commands,
 		rules_path,
 		rules
 	)?;
@@ -1370,6 +1473,13 @@ fn apply_config_override(mut base: Config, value: &Value) -> Result<Config> {
 					base.max_output_bytes = value.as_u64().ok_or_else(|| anyhow!("max_output_bytes must be non-negative integer"))? as usize;
 				}
 			}
+			"max_concurrent_commands" => {
+				if !value.is_null() {
+					base.max_concurrent_commands = value.as_u64()
+						.and_then(|value| usize::try_from(value).ok())
+						.ok_or_else(|| anyhow!("max_concurrent_commands must be a positive integer"))?;
+				}
+			}
 			"rules_path" => {
 				if !value.is_null() {
 					base.rules_path = PathBuf::from(value.as_str().ok_or_else(|| anyhow!("rules_path must be string"))?);
@@ -1396,6 +1506,7 @@ fn apply_config_override(mut base: Config, value: &Value) -> Result<Config> {
 		base.allow_escape,
 		base.dynamic_scopes,
 		base.max_output_bytes,
+		base.max_concurrent_commands,
 		base.rules_path.clone(),
 		base.rules.clone()
 	)
@@ -1428,8 +1539,12 @@ fn finalize_config(
 	allow_escape: bool,
 	dynamic_scopes: bool,
 	max_output_bytes: usize,
+	max_concurrent_commands: usize,
 	rules_path: PathBuf,
 	rules: Vec<String>) -> Result<Config> {
+	if max_concurrent_commands == 0 {
+		return Err(anyhow!("max_concurrent_commands must be a positive integer"));
+	}
 	let default_index = roots.iter()
 		.position(|root| root.default)
 		.unwrap_or(0);
@@ -1446,6 +1561,7 @@ fn finalize_config(
 		allow_escape,
 		dynamic_scopes,
 		max_output_bytes,
+		max_concurrent_commands,
 		rules_path,
 		rules
 	})
@@ -1485,8 +1601,14 @@ fn config_schema() -> Value {
 			"max_output_bytes": {
 				"type": "integer",
 				"minimum": 0,
-				"description": "Maximum combined stdout/stderr bytes returned to the client. Default: 65536.",
+				"description": "Maximum combined stdout/stderr bytes retained before output markers. Default: 65536.",
 				"scope": "any"
+			},
+			"max_concurrent_commands": {
+				"type": "integer",
+				"minimum": 1,
+				"description": "Maximum simultaneous scripts per server process. Default: 8. Excess requests receive an error.",
+				"scope": "configuration"
 			},
 			"rules_path": {
 				"type": "string",
@@ -1506,38 +1628,61 @@ fn config_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
-	use super::{split_output_budget, truncate_output, truncate_string_bytes};
+	use super::{CapturedOutput, execute_script};
+	use std::path::Path;
 
 	#[test]
-	fn truncates_single_stream_to_limit() {
-		let output = truncate_output("a".repeat(100), String::new(), 32);
-		assert!(output.truncated);
-		assert!(output.stdout.len() <= 32);
-		assert_eq!(output.stderr, "");
-		assert_eq!(output.omitted_bytes, 68);
+	fn captures_head_and_tail_with_per_stream_markers() {
+		let mut output = CapturedOutput::new(10);
+		output.push(b"abcdef", false);
+		output.push(b"123456", true);
+		output.push(b"ghijkl", false);
+		let result = output.finish();
+		assert_eq!(output.head.len() + output.tail.len(), 10);
+		assert_eq!(result.stdout_bytes, 12);
+		assert_eq!(result.stderr_bytes, 6);
+		assert_eq!(result.omitted_bytes, 8);
+		assert!(result.stdout.contains("bytes stripped from stdout"));
+		assert!(result.stderr.contains("bytes stripped from stderr"));
+		assert!(result.stdout.starts_with("abcde"));
+		assert!(result.stdout.ends_with("hijkl"));
 	}
 
 	#[test]
-	fn splits_budget_across_stdout_and_stderr() {
-		let (stdout_limit, stderr_limit) = split_output_budget(90, 10, 50);
-		assert_eq!(stdout_limit + stderr_limit, 50);
-		assert!(stdout_limit > stderr_limit);
+	fn zero_budget_reports_all_omitted_bytes() {
+		let mut output = CapturedOutput::new(0);
+		output.push(b"hello", false);
+		let result = output.finish();
+		assert_eq!(result.omitted_bytes, 5);
+		assert!(result.stdout.contains("5 bytes stripped from stdout"));
 	}
 
-	#[test]
-	fn preserves_utf8_boundaries_when_truncating() {
-		let value = "hello🙂world";
-		let truncated = truncate_string_bytes(value, 10);
-		assert!(truncated.is_char_boundary(truncated.len()));
-		assert!(truncated.len() <= 10);
+	#[tokio::test]
+	async fn large_output_is_bounded_while_draining() {
+		let (_, output) = execute_script("head -c 100000 /dev/zero", Path::new("."), 3000, 64).await.unwrap();
+		assert!(output.head.len() + output.tail.len() <= 64);
+		assert_eq!(output.finish().stdout_bytes, 100000);
 	}
 
-	#[test]
-	fn zero_budget_returns_empty_streams() {
-		let output = truncate_output("stdout".to_string(), "stderr".to_string(), 0);
-		assert!(output.truncated);
-		assert!(output.stdout.is_empty());
-		assert!(output.stderr.is_empty());
-		assert_eq!(output.omitted_bytes, 12);
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn timeout_kills_background_descendants() {
+		let marker = std::env::temp_dir().join(format!("mcp-cli-descendant-{}", std::process::id()));
+		let script = format!("sleep 10 & echo $! > {}; wait", marker.display());
+		let result = execute_script(&script, Path::new("."), 200, 64).await;
+		assert!(result.is_err());
+		let pid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+		std::fs::remove_file(marker).unwrap();
+		let mut running = true;
+		for _ in 0..50 {
+			running = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+				.map(|stat| stat.split_whitespace().nth(2) != Some("Z"))
+				.unwrap_or(false);
+			if !running {
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+		assert!(!running, "descendant is still running");
 	}
-}
+		}
