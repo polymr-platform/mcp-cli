@@ -40,6 +40,7 @@ Supported CLI flags:
 
 Configuration fields:
 
+- `roots`: replaces the previous root list. If empty or no entry has `default: true`, commands start in the server's startup working directory unless a `cwd` is supplied. Other configured roots remain available by absolute path.
 - `rules`: inline rules in the same DSL format as the rules file
 - `dynamic_scopes`: allow execution when scopes are only known at runtime
 - `max_output_bytes`: maximum combined raw stdout/stderr bytes retained

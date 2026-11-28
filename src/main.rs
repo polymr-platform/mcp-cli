@@ -1312,10 +1312,7 @@ fn load_config() -> Result<Config> {
 	let cwd = env::current_dir()?;
 	let mut max_output_bytes = 64 * 1024;
 	let mut max_concurrent_commands = 8;
-	let mut roots = vec![RootConfig {
-		path: cwd.clone(),
-		default: true,
-	}];
+	let mut roots = Vec::new();
 	let mut allow_escape = false;
 	let mut dynamic_scopes = true;
 	let mut rules_path = cwd.join(".mcp-cli").join("rules.txt");
@@ -1528,9 +1525,6 @@ fn parse_root_inputs(value: &Value) -> Result<Vec<RootConfig>> {
 			default
 		});
 	}
-	if roots.is_empty() {
-		return Err(anyhow!("roots must not be empty"));
-	}
 	Ok(roots)
 }
 
@@ -1545,14 +1539,26 @@ fn finalize_config(
 	if max_concurrent_commands == 0 {
 		return Err(anyhow!("max_concurrent_commands must be a positive integer"));
 	}
-	let default_index = roots.iter()
-		.position(|root| root.default)
-		.unwrap_or(0);
-	for (index, root) in roots.iter_mut().enumerate() {
-		root.default = index == default_index;
+	for root in &mut roots {
 		root.path = root.path
 			.canonicalize()
 			.unwrap_or_else(|_| root.path.clone());
+	}
+	let default_index = if let Some(index) = roots.iter().position(|root| root.default) {
+		index
+	}
+	else {
+		let cwd = env::current_dir()?.canonicalize()?;
+		if let Some(index) = roots.iter().position(|root| root.path == cwd) {
+			index
+		}
+		else {
+			roots.push(RootConfig { path: cwd, default: true });
+			roots.len() - 1
+		}
+	};
+	for (index, root) in roots.iter_mut().enumerate() {
+		root.default = index == default_index;
 	}
 	let default_root = roots[default_index].path.clone();
 	Ok(Config {
@@ -1576,8 +1582,7 @@ fn config_schema() -> Value {
 		"properties": {
             "roots": {
                 "type": "array",
-                "minItems": 1,
-                "description": "Allowed roots. The default root is used for relative paths.",
+				"description": "Allowed roots. Relative paths use the default root, or the server working directory if none is marked default.",
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1621,8 +1626,7 @@ fn config_schema() -> Value {
                 "items": { "type": "string" },
                 "scope": "any"
             }
-        },
-		"required": ["roots"]
+		}
 	})
 }
 
