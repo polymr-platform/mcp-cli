@@ -103,6 +103,7 @@ struct RootConfig {
 #[derive(Clone)]
 struct Config {
 	roots: Vec<RootConfig>,
+	workspace_roots: Vec<RootConfig>,
 	default_root: PathBuf,
 	allow_escape: bool,
 	dynamic_scopes: bool,
@@ -1406,6 +1407,7 @@ fn load_config() -> Result<Config> {
 	}
 	let config = finalize_config(
 		roots,
+		load_workspace_roots()?,
 		allow_escape,
 		dynamic_scopes,
 		max_output_bytes,
@@ -1499,13 +1501,14 @@ fn apply_config_override(mut base: Config, value: &Value) -> Result<Config> {
 		}
 	}
 	finalize_config(
-		base.roots.clone(),
+		base.roots,
+		base.workspace_roots,
 		base.allow_escape,
 		base.dynamic_scopes,
 		base.max_output_bytes,
 		base.max_concurrent_commands,
-		base.rules_path.clone(),
-		base.rules.clone()
+		base.rules_path,
+		base.rules
 	)
 }
 
@@ -1528,8 +1531,42 @@ fn parse_root_inputs(value: &Value) -> Result<Vec<RootConfig>> {
 	Ok(roots)
 }
 
+fn load_workspace_roots() -> Result<Vec<RootConfig>> {
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct WorkspaceRoot {
+		path: PathBuf,
+		primary: bool,
+	}
+
+	let value = match env::var("POLYMR_FILE_ROOTS") {
+		Ok(value) => value,
+		Err(env::VarError::NotPresent) => return Ok(Vec::new()),
+		Err(err) => return Err(anyhow!("POLYMR_FILE_ROOTS: {err}")),
+	};
+	let roots: Vec<WorkspaceRoot> = serde_json::from_str(&value)
+		.map_err(|err| anyhow!("POLYMR_FILE_ROOTS: {err}"))?;
+	if roots.iter().filter(|root| root.primary).count() != 1 {
+		return Err(anyhow!("POLYMR_FILE_ROOTS must contain exactly one primary root"));
+	}
+	roots.into_iter().map(|root| {
+		if !root.path.is_absolute() {
+			return Err(anyhow!("POLYMR_FILE_ROOTS paths must be absolute: {}", root.path.display()));
+		}
+		let path = root.path.canonicalize()
+			.map_err(|err| anyhow!("POLYMR_FILE_ROOTS cannot resolve {}: {err}", root.path.display()))?;
+		let metadata = path.metadata()
+			.map_err(|err| anyhow!("POLYMR_FILE_ROOTS cannot inspect {}: {err}", path.display()))?;
+		if !metadata.is_dir() {
+			return Err(anyhow!("POLYMR_FILE_ROOTS path is not a directory: {}", path.display()));
+		}
+		Ok(RootConfig { path, default: false })
+	}).collect()
+}
+
 fn finalize_config(
 	mut roots: Vec<RootConfig>,
+	workspace_roots: Vec<RootConfig>,
 	allow_escape: bool,
 	dynamic_scopes: bool,
 	max_output_bytes: usize,
@@ -1557,12 +1594,17 @@ fn finalize_config(
 			roots.len() - 1
 		}
 	};
-	for (index, root) in roots.iter_mut().enumerate() {
-		root.default = index == default_index;
-	}
 	let default_root = roots[default_index].path.clone();
+	// Select the configured default before merging or deduplicating roots.
+	let mut seen = HashSet::new();
+	roots.extend(workspace_roots.iter().cloned());
+	roots.retain(|root| seen.insert(root.path.clone()));
+	for root in &mut roots {
+		root.default = root.path == default_root;
+	}
 	Ok(Config {
 		roots,
+		workspace_roots,
 		default_root,
 		allow_escape,
 		dynamic_scopes,
@@ -1632,8 +1674,24 @@ fn config_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
-	use super::{CapturedOutput, execute_script};
-	use std::path::Path;
+	use super::{CapturedOutput, RootConfig, execute_script, finalize_config};
+	use std::path::{Path, PathBuf};
+
+	#[test]
+	fn canonical_duplicates_keep_the_explicit_default() {
+		let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+		let path = cwd.join("src").canonicalize().unwrap();
+		let alias = cwd.join("tests").join("..").join("src");
+		let config = finalize_config(
+			vec![RootConfig { path: path.clone(), default: false }, RootConfig { path: alias.clone(), default: true }],
+			vec![RootConfig { path: path.clone(), default: false }],
+			false, true, 65536, 8, PathBuf::from("rules.txt"), Vec::new(),
+		).unwrap();
+		assert_eq!(config.roots.len(), 1);
+		assert_eq!(config.roots[0].path, path);
+		assert!(config.roots[0].default);
+		assert_eq!(config.default_root, path);
+	}
 
 	#[test]
 	fn captures_head_and_tail_with_per_stream_markers() {

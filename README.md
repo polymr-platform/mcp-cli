@@ -40,7 +40,7 @@ Supported CLI flags:
 
 Configuration fields:
 
-- `roots`: replaces the previous root list. If empty or no entry has `default: true`, commands start in the server's startup working directory unless a `cwd` is supplied. Other configured roots remain available by absolute path.
+- `roots`: replaces the previous server-configured root list, not the roots supplied through `POLYMR_FILE_ROOTS`. If empty or no entry has `default: true`, commands start in the server's startup working directory unless a `cwd` is supplied. Other configured roots remain available by absolute path.
 - `rules`: inline rules in the same DSL format as the rules file
 - `dynamic_scopes`: allow execution when scopes are only known at runtime
 - `max_output_bytes`: maximum combined raw stdout/stderr bytes retained
@@ -69,6 +69,11 @@ Environment variables:
 - `MCP_RULES`: same as `--rules`
 - `MCP_RULES_INLINE`: inline rules in the same DSL format as the rules file
 - `MCP_CONFIG`: same as `--config`
+- `POLYMR_FILE_ROOTS`: optional JSON array of objects with an absolute `path` string pointing to an existing directory and a `primary` boolean. Unknown fields are rejected, and exactly one entry must have `primary: true`. Invalid values fail startup. These checks do not apply to legacy root configuration.
+
+For example: `POLYMR_FILE_ROOTS='[{"path":"/workspace/main","primary":true},{"path":"/workspace/shared, assets","primary":false}]'`.
+
+Polymr roots are added to the CLI's allowed roots, including after a config file or `initialize` replaces the server-configured list. Duplicate canonical paths are merged without changing the configured default. The `primary` flag identifies the primary workspace folder; it does not set the working directory. Roots are used by the CLI's working-directory and scope checks. They do not grant command permissions or sandbox launched processes.
 
 Calls can execute concurrently within one server process; responses may arrive out of request order and are matched by JSON-RPC ID. Calls exceeding `max_concurrent_commands` receive a `too many concurrent commands` error instead of waiting. Changing that limit via `initialize` requires no active commands.
 
