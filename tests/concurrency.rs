@@ -110,6 +110,83 @@ fn workspace_roots_merge_without_overriding_configured_cwd_or_policy() {
 	std::fs::remove_dir_all(base).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn run_script_reports_only_observed_final_cwd() {
+	let base = std::env::temp_dir().join(format!("mcp-cli-final-cwd-{}", std::process::id()));
+	std::fs::create_dir(&base).unwrap();
+	struct Fixture(std::path::PathBuf);
+	impl Drop for Fixture {
+		fn drop(&mut self) {
+			if let Err(err) = std::fs::remove_dir_all(&self.0) {
+				eprintln!("failed to remove fixture: {err}");
+			}
+		}
+	}
+	let fixture = Fixture(base.canonicalize().unwrap());
+	let base = &fixture.0;
+	let sub = base.join("space dir");
+	std::fs::create_dir(&sub).unwrap();
+	let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-cli"))
+		.current_dir(base).env_clear().env("HOME", base).env("PATH", "/usr/bin:/bin")
+		.arg("--rules").arg(base.join("rules.txt"))
+		.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+	let mut stdin = child.stdin.take().unwrap();
+	let mut stdout = BufReader::new(child.stdout.take().unwrap());
+	let mut id = 0;
+	let mut send = |method: &str, params: Value| {
+		id += 1;
+		writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+		let mut line = String::new();
+		assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+		let response: Value = serde_json::from_str(&line).unwrap();
+		assert_eq!(response["id"], id);
+		response
+	};
+	let tools = send("tools/list", json!({}));
+	let tool = &tools["result"]["tools"][0];
+	assert_eq!(tool["inputSchema"], json!({
+		"type": "object", "required": ["script"], "additionalProperties": false,
+		"properties": {
+			"script": {"type": "string", "description": "Bash script to run. Multi-line supported."},
+			"cwd": {"type": "string", "description": "Working directory for the script."},
+			"timeout_ms": {"type": "integer", "minimum": 1, "description": "Execution timeout in milliseconds. Default: 900000 (15 minutes)."}
+		}
+	}));
+	assert_eq!(tool["outputSchema"]["properties"]["finalCwd"]["type"], json!(["string", "null"]));
+	let mut call = |arguments: Value| send("tools/call", json!({"name": "run_script", "arguments": arguments,
+		"_meta": {"allowed_scopes": ["execute:cli:*"]}}));
+	for (script, code, cwd, out, err, text) in [
+		(":", Some(0), Some(base), "", "", ""),
+		("cd 'space dir'", Some(0), Some(&sub), "", "", ""),
+		("cd 'space dir' && false", Some(1), Some(&sub), "", "", ""),
+		("(cd 'space dir')", Some(0), Some(base), "", "", ""),
+		("set -e; false && true", Some(1), Some(base), "", "", ""),
+		("printf out; printf err >&2; false", Some(1), Some(base), "out", "err", "out\n--\nerr"),
+		("cd 'space dir'; exit 7", Some(7), None, "", "", ""),
+		("cd 'space dir'; exec true", Some(0), None, "", "", ""),
+		("set -e; cd 'space dir'; false", Some(1), None, "", "", ""),
+		("kill -KILL \"$$\"", None, None, "", "", ""),
+		("trap 'printf %s \"$?\"; cd ..' EXIT; cd 'space dir'; false", Some(1), None, "1", "", "1"),
+		("printf %s tail\\", Some(0), None, "tail\\", "", "tail\\"),
+		("for f in /dev/fd/*; do if [[ -S $f ]]; then n=${f##*/}; exec {n}>&-; fi; done; false", Some(1), None, "", "", ""),
+		("for f in /dev/fd/*; do if [[ -S $f ]]; then eval \"exec ${f##*/}>&2\"; fi; done; false", Some(1), None, "", "", ""),
+	] {
+		let response = call(json!({"script": script}));
+		let result = &response["result"];
+		assert_eq!(result["structuredContent"], json!({"finalCwd": cwd, "exitCode": code, "stdout": out, "stderr": err}), "{script}: {response}");
+		assert_eq!(result["content"], json!([{"type": "text", "text": text}]), "{script}: {response}");
+	}
+	let response = call(json!({}));
+	assert!(response.get("result").is_none());
+	assert_eq!(response["error"]["message"], "script is required");
+	let response = call(json!({"script": "sleep 1", "timeout_ms": 30}));
+	assert!(response.get("result").is_none());
+	assert_eq!(response["error"]["message"], "command timeout after 30 ms");
+	drop(stdin);
+	assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn malformed_workspace_roots_fail_startup() {
 	for input in [

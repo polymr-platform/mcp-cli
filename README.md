@@ -81,6 +81,8 @@ Commands default to a 15-minute timeout. `timeout_ms` may exceed 15 minutes, but
 
 Output is drained continuously, retaining at most `max_output_bytes` raw bytes across stdout and stderr combined (half from the start, half from the end). Each stream with omitted content contains an inline `[... N bytes stripped from stdout/stderr ...]` marker between its retained beginning and end; `structuredContent.outputLimit` reports original byte counts and omitted bytes. Markers and UTF-8 replacement characters can make the rendered response slightly larger than the raw-byte limit.
 
+`structuredContent.finalCwd` reports the executing Bash shell's physical working directory on ordinary completion on Unix, even with a nonzero exit code. It is always `null` on Windows and is also `null` when the directory cannot be confirmed, for example after an early `exit`, `exec`, a signal, or with active traps. Reporting uses a separate Unix channel and does not add to stdout or stderr. The appended report step is observable to scripts that inspect their Bash command string or trace execution. Protocol errors such as timeouts still have no structured result.
+
 ## Rules file
 
 Rules live in `.mcp-cli/rules.txt`. The file is additive: when the bundled defaults expand, new rules are appended without removing or rewriting user edits.

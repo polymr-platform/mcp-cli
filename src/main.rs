@@ -9,6 +9,8 @@ use std::time::Duration;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::{io::Read, os::{fd::AsRawFd, unix::net::UnixStream}};
 use tokio::io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
@@ -260,7 +262,7 @@ async fn handle_request(
 			json!({
 				"serverInfo": {
                     "name": "mcp-cli",
-                    "version": "0.1.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 },
 				"configSchema": config_schema(),
 				"capabilities": {
@@ -379,11 +381,12 @@ fn tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "exitCode": { "type": ["integer", "null"] },
+				"finalCwd": { "type": ["string", "null"], "description": "Physical working directory of the executing Bash shell at ordinary completion, or null when unconfirmed." },
                 "stdout": { "type": "string", "description": "Captured stdout; a bytes-stripped marker separates retained beginning and end when truncated." },
                 "stderr": { "type": "string", "description": "Captured stderr; a bytes-stripped marker separates retained beginning and end when truncated." },
                 "outputLimit": { "type": "object", "description": "Present when output was truncated; includes maxBytes, stdoutBytes, stderrBytes and omittedBytes." }
             },
-            "required": ["stdout", "stderr"]
+            "required": ["stdout", "stderr", "finalCwd"]
         }
 	})
 }
@@ -470,18 +473,33 @@ async fn run_script(
 			scopes: requested_scopes
 		}.into());
 	}
-	let (exit_code, output) = execute_script(script, &cwd, timeout_ms, config.max_output_bytes).await?;
-	Ok(build_tool_outcome(config.max_output_bytes, intents, requested_scopes, exit_code, output))
+	// Leave incomplete input alone: appending a line can change how Bash parses EOF.
+	let report_cwd = !tree.root_node().has_error() && !script.trim_end_matches('\n').ends_with('\\');
+	let (exit_code, final_cwd, output) = execute_script(script, &cwd, timeout_ms, config.max_output_bytes, report_cwd).await?;
+	Ok(build_tool_outcome(config.max_output_bytes, intents, requested_scopes, exit_code, final_cwd, output))
 }
 
-async fn execute_script(script: &str, cwd: &Path, timeout_ms: u64, max_output_bytes: usize) -> Result<(Option<i32>, CapturedOutput)> {
+async fn execute_script(script: &str, cwd: &Path, timeout_ms: u64, max_output_bytes: usize, report_cwd: bool) -> Result<(Option<i32>, Option<String>, CapturedOutput)> {
 	let mut cmd = Command::new("bash");
-	cmd.arg("-lc").arg(script).current_dir(cwd)
+	cmd.arg("-lc");
+	#[cfg(unix)]
+	let cwd_report = if report_cwd { append_cwd_report(&mut cmd, script) } else { None };
+	#[cfg(unix)]
+	if cwd_report.is_none() {
+		cmd.arg(script);
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = report_cwd;
+		cmd.arg(script);
+	}
+	cmd.current_dir(cwd)
 		.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
 		.kill_on_drop(true);
 	#[cfg(unix)]
 	cmd.process_group(0);
 	let mut child = cmd.spawn()?;
+	drop(cmd);
 	let process_id = child.id();
 	let stdout = child.stdout.take().ok_or_else(|| anyhow!("stdout pipe unavailable"))?;
 	let stderr = child.stderr.take().ok_or_else(|| anyhow!("stderr pipe unavailable"))?;
@@ -498,7 +516,11 @@ async fn execute_script(script: &str, cwd: &Path, timeout_ms: u64, max_output_by
 		Ok(Ok(status)) => {
 			let output = Arc::try_unwrap(output).map_err(|_| anyhow!("output readers still active"))?
 				.into_inner().map_err(|_| anyhow!("output lock poisoned"))?;
-			Ok((status.code(), output))
+			#[cfg(unix)]
+			let final_cwd = status.code().and_then(|_| cwd_report.and_then(read_cwd_report));
+			#[cfg(not(unix))]
+			let final_cwd = None;
+			Ok((status.code(), final_cwd, output))
 		}
 		other => {
 			#[cfg(unix)]
@@ -525,6 +547,62 @@ async fn execute_script(script: &str, cwd: &Path, timeout_ms: u64, max_output_by
 		}
 	}
 	}
+
+#[cfg(unix)]
+fn append_cwd_report(cmd: &mut Command, script: &str) -> Option<UnixStream> {
+	let (reader, writer) = match UnixStream::pair().and_then(|(reader, writer)| {
+		reader.set_nonblocking(true)?;
+		writer.set_nonblocking(true)?;
+		Ok((reader, writer))
+	}) {
+		Ok(pair) => pair,
+		Err(err) => {
+			eprintln!("failed to open working-directory report channel: {err}");
+			return None;
+		}
+	};
+	let fd = writer.as_raw_fd();
+	// Use a subshell to preserve positional parameters. Keep reporting failures
+	// from firing ERR or changing the status, even with errexit enabled. Check the
+	// descriptor before redirecting: the script may have closed or repurposed it.
+	cmd.arg(format!(r#"{script}
+(
+	\builtin set -- "$?"
+	if [[ -S /dev/fd/{fd} && ! /dev/fd/{fd} -ef /dev/fd/1 && ! /dev/fd/{fd} -ef /dev/fd/2 && -z $(\builtin trap -p) ]]; then
+		{{ \builtin pwd -P && \builtin printf '\0'; }} 2>/dev/null 1>&{fd}
+	fi
+	\builtin exit "$1"
+) || \builtin exit "$?""#));
+	// Keep the writer alive through spawn; clear CLOEXEC only in this command's child.
+	unsafe {
+		cmd.pre_exec(move || {
+			if libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	Some(reader)
+}
+
+#[cfg(unix)]
+fn read_cwd_report(reader: UnixStream) -> Option<String> {
+	let mut bytes = Vec::new();
+	// A descendant may still own the write end. Read available bytes, not to EOF.
+	match reader.take(64 * 1024).read_to_end(&mut bytes) {
+		Ok(_) => {},
+		Err(err) if err.kind() == io::ErrorKind::WouldBlock => {},
+		Err(err) => {
+			eprintln!("failed to read working-directory report: {err}");
+			return None;
+		}
+	}
+	let path = std::str::from_utf8(bytes.strip_suffix(b"\n\0")?).ok()?;
+	if path.contains('\0') || !Path::new(path).is_absolute() {
+		return None;
+	}
+	Some(path.into())
+}
 
 async fn read_output<R: AsyncRead + Unpin>(mut reader: R, output: Arc<Mutex<CapturedOutput>>, stderr: bool) -> io::Result<()> {
 	let mut buffer = [0u8; 8192];
@@ -612,7 +690,9 @@ fn build_tool_outcome(
 	intents: Vec<CommandIntent>,
 	requested_scopes: Vec<String>,
 	exit_code: Option<i32>,
-	output: CapturedOutput) -> ToolOutcome {
+	final_cwd: Option<String>,
+	output: CapturedOutput,
+) -> ToolOutcome {
 	let truncation = output.finish();
 	let safe_count = intents.iter()
 		.filter(|intent| intent.scope.contains("execute:cli:safe:"))
@@ -639,6 +719,7 @@ fn build_tool_outcome(
 	};
 	let mut structured = json!({
 		"exitCode": exit_code,
+		"finalCwd": final_cwd,
 		"stdout": truncation.stdout,
 		"stderr": truncation.stderr
 	});
@@ -1719,9 +1800,21 @@ mod tests {
 		assert!(result.stdout.contains("5 bytes stripped from stdout"));
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn cwd_report_does_not_wait_for_inherited_writer() {
+		use std::{io::Write, os::unix::net::UnixStream};
+
+		let (reader, mut writer) = UnixStream::pair().unwrap();
+		reader.set_nonblocking(true).unwrap();
+		writer.write_all(b"/some path\n\0").unwrap();
+		assert_eq!(super::read_cwd_report(reader).as_deref(), Some("/some path"));
+		drop(writer);
+	}
+
 	#[tokio::test]
 	async fn large_output_is_bounded_while_draining() {
-		let (_, output) = execute_script("head -c 100000 /dev/zero", Path::new("."), 3000, 64).await.unwrap();
+		let (_, _, output) = execute_script("head -c 100000 /dev/zero", Path::new("."), 3000, 64, true).await.unwrap();
 		assert!(output.head.len() + output.tail.len() <= 64);
 		assert_eq!(output.finish().stdout_bytes, 100000);
 	}
@@ -1731,7 +1824,7 @@ mod tests {
 	async fn timeout_kills_background_descendants() {
 		let marker = std::env::temp_dir().join(format!("mcp-cli-descendant-{}", std::process::id()));
 		let script = format!("sleep 10 & echo $! > {}; wait", marker.display());
-		let result = execute_script(&script, Path::new("."), 200, 64).await;
+		let result = execute_script(&script, Path::new("."), 200, 64, true).await;
 		assert!(result.is_err());
 		let pid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
 		std::fs::remove_file(marker).unwrap();
